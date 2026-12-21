@@ -1,0 +1,38 @@
+# Android / Gradle
+*.iml
+.gradle
+.kotlin/
+/local.properties
+local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+/build
+/app/build
+/captures
+.externalNativeBuild
+.cxx
+
+# Web (Next.js)
+web/node_modules/
+web/.next/
+web/out/
+web/tsconfig.tsbuildinfo
+
+# Backend (Python)
+backend/.venv/
+**/__pycache__/
+*.py[cod]
+**/.pytest_cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
+Thumbs.db
