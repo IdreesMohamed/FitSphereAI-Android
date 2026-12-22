@@ -23,6 +23,7 @@ import {
   StaggerItem,
 } from "../shared/MotionPrimitives";
 import { SkeletonCanvas } from "../shared/SkeletonCanvas";
+import { DailyTasksSection } from "../DailyTasksSection";
 
 const DAILY_DRILLS = [
   {
@@ -190,6 +191,9 @@ export function HomePage() {
           </StaggerItem>
         ))}
       </StaggerGroup>
+
+      {/* Today's Task — Daily Fitness Challenges & Brain Games */}
+      <DailyTasksSection />
 
       {/* Recommended Daily Corrective Movement Drills */}
       <section className="space-y-3">

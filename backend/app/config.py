@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     vlm_provider_endpoint: str = ""
     vlm_api_key: str = ""
 
+    # Auth / Sessions (Override JWT_SECRET in production!)
+    jwt_secret: str = "fitsphere-dev-secret-change-in-production"
+    jwt_exp_hours: int = 24 * 7
+
     # CORS
     cors_allowed_origins: str = "http://localhost:3000,https://fitsphere.ai"
 

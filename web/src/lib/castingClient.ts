@@ -18,14 +18,16 @@ export class WearableCastClient {
   private ws: WebSocket | null = null;
   private connected = false;
 
-  connect(sessionId: string, baseWsUrl = "ws://localhost:8000/api/v1/ws/cast", onStatus?: (ok: boolean) => void): void {
+  connect(sessionId: string, baseWsUrl?: string, onStatus?: (ok: boolean) => void): void {
     if (typeof window === "undefined" || !("WebSocket" in window)) {
       onStatus?.(false);
       return;
     }
+    const host = window.location.hostname || "127.0.0.1";
+    const resolvedBase = baseWsUrl || `ws://${host}:8000/v1/ws/cast`;
     this.disconnect();
     try {
-      const ws = new WebSocket(`${baseWsUrl}/${encodeURIComponent(sessionId)}`);
+      const ws = new WebSocket(`${resolvedBase}/${encodeURIComponent(sessionId)}`);
       ws.onopen = () => {
         this.connected = true;
         onStatus?.(true);

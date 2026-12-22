@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { FilesetResolver, PoseLandmarker } from "@mediapipe/tasks-vision";
 import {
@@ -11,31 +11,33 @@ import {
   Eye,
   Hand,
   Infinity as InfinityIcon,
+  Mic,
   Pause,
   Play,
   RotateCcw,
+  Send,
+  Sparkles,
+  Square,
   Target,
+  Video,
   Volume2,
   VolumeX,
 } from "lucide-react";
 import {
   BothHandsGestureDetector,
-  EXERCISE_PRESETS,
-  FivePhaseRepFsm,
   LANDMARK,
   Landmark3D,
   LandmarkSmoother,
   SKELETON_CONNECTIONS,
-  computeBilateralAsymmetryPct,
-  computeJointAngleDeg,
-  computeKneeValgusIndex,
   evaluateFramingAndView,
   type CameraViewAngle,
   type JointStatus,
 } from "@/lib/biomechanics";
+import { SixExerciseLiveTracker } from "@/lib/exerciseEvaluators";
 import { WebVoiceCoach } from "@/lib/voiceCoach";
 import { WearableCastClient } from "@/lib/castingClient";
-import { useAppState } from "@/lib/appState";
+import { useAppState, type ExerciseId } from "@/lib/appState";
+import { platformApi, type ApiAdvisorResponse } from "@/lib/api";
 import { EXERCISE_LIST, EXERCISE_SPECS } from "@/lib/exercises";
 import { BipaConsentModal } from "../BipaConsentModal";
 import {
@@ -59,6 +61,9 @@ interface DeviationEntry {
 
 export function LiveHudStudioPage() {
   const {
+    user,
+    openUserProfile,
+    refreshUser,
     selectedExercise,
     setSelectedExercise,
     studioMode,
@@ -75,10 +80,16 @@ export function LiveHudStudioPage() {
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const demoCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recordStartMsRef = useRef<number>(0);
   const rafRef = useRef<number | null>(null);
   const landmarkerRef = useRef<PoseLandmarker | null>(null);
   const smootherRef = useRef(new LandmarkSmoother(0.35, 0.15));
-  const fsmRef = useRef(new FivePhaseRepFsm(EXERCISE_PRESETS.squat));
+  const trackerRef = useRef(new SixExerciseLiveTracker(selectedExercise));
+  const selectedExerciseRef = useRef<ExerciseId>(selectedExercise);
+  selectedExerciseRef.current = selectedExercise;
   const gestureRef = useRef(new BothHandsGestureDetector(2000));
   const castRef = useRef(new WearableCastClient());
   const voiceRef = useRef<WebVoiceCoach | null>(null);
@@ -94,6 +105,164 @@ export function LiveHudStudioPage() {
   const [viewAngle, setViewAngle] = useState<CameraViewAngle>("FRONT");
   const [framingToast, setFramingToast] = useState<string | null>(null);
   const [handsHoldPct, setHandsHoldPct] = useState(0);
+
+  // Live Workout Recording state
+  const [isRecording, setIsRecording] = useState(false);
+  const [recSec, setRecSec] = useState(0);
+  const [savingVideo, setSavingVideo] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  // AI Voice Fitness Advisor state
+  const [advisorPrompt, setAdvisorPrompt] = useState("");
+  const [advisorLoading, setAdvisorLoading] = useState(false);
+  const [advisorListening, setAdvisorListening] = useState(false);
+  const [advisorReply, setAdvisorReply] = useState<ApiAdvisorResponse | null>(null);
+
+  const handleDemoCanvasReady = useCallback((el: HTMLCanvasElement | null) => {
+    demoCanvasRef.current = el;
+  }, []);
+
+  useEffect(() => {
+    if (!isRecording) return;
+    const id = setInterval(() => setRecSec((s) => s + 1), 1000);
+    return () => clearInterval(id);
+  }, [isRecording]);
+
+  const startRecording = () => {
+    setErrorMsg(null);
+    setSavedNotice(null);
+    try {
+      let stream: MediaStream | null = null;
+      if (sourceMode === "camera" && videoRef.current?.srcObject instanceof MediaStream) {
+        stream = videoRef.current.srcObject;
+      } else if (demoCanvasRef.current && "captureStream" in demoCanvasRef.current) {
+        stream = demoCanvasRef.current.captureStream(30);
+      }
+      if (!stream) {
+        setErrorMsg("Recording source not ready yet. Try again in a moment.");
+        return;
+      }
+      if (typeof MediaRecorder === "undefined") {
+        setErrorMsg("MediaRecorder is not supported in this browser.");
+        return;
+      }
+      recordedChunksRef.current = [];
+      const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
+        ? "video/webm;codecs=vp9"
+        : MediaRecorder.isTypeSupported("video/webm")
+        ? "video/webm"
+        : "";
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        void persistRecordedVideo();
+      };
+      mediaRecorderRef.current = recorder;
+      recordStartMsRef.current = Date.now();
+      setRecSec(0);
+      recorder.start(250);
+      setIsRecording(true);
+      appendLog(`Recording started for ${spec.name}.`, "OPTIMAL");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Could not start recording.");
+    }
+  };
+
+  const stopRecording = () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+    setIsRecording(false);
+  };
+
+  const persistRecordedVideo = async () => {
+    const chunks = recordedChunksRef.current;
+    if (chunks.length === 0) return;
+    setSavingVideo(true);
+    try {
+      const blob = new Blob(chunks, { type: "video/webm" });
+      const duration = Math.max(1, Math.round((Date.now() - recordStartMsRef.current) / 1000));
+      const uploaded = await platformApi.uploadMedia(blob, `${selectedExercise}-${Date.now()}.webm`);
+      await platformApi.createWorkoutVideo({
+        user_id: user.userId,
+        exercise_id: selectedExercise,
+        title: `${spec.name} Session (${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`,
+        video_url: uploaded.url,
+        duration_sec: duration,
+        reps: spec.isStaticHold ? holdSec : reps,
+        form_score: Math.round(tel.formScore),
+        notes: `${studioMode === "challenge" ? "Challenge" : "Practice"} mode · ${sourceMode === "camera" ? "Live camera" : "Skeleton capture"}`,
+      });
+      await refreshUser();
+      setSavedNotice(`Saved ${spec.name} workout video (${duration}s) to your Profile history.`);
+      appendLog(`Workout video saved to Profile (${duration}s).`, "OPTIMAL");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? `Save failed: ${err.message}` : "Could not save workout video.");
+    } finally {
+      setSavingVideo(false);
+    }
+  };
+
+  const askFitnessAdvisor = async (promptText: string) => {
+    const clean = promptText.trim();
+    if (!clean) return;
+    setAdvisorLoading(true);
+    setAdvisorPrompt("");
+    try {
+      const res = await platformApi.askAdvisor(user.userId, clean);
+      setAdvisorReply(res);
+      setAriaMessage(res.spoken_cue);
+      if (!voiceMuted) {
+        setSpeakingCue(true);
+        voiceRef.current?.speakCue(res.reply, true);
+        setTimeout(() => setSpeakingCue(false), 3200);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Advisor unavailable.");
+    } finally {
+      setAdvisorLoading(false);
+    }
+  };
+
+  const startAdvisorVoice = () => {
+    if (typeof window === "undefined") return;
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult: ((ev: { results: { [i: number]: { [j: number]: { transcript: string } } } }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start(): void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult: ((ev: { results: { [i: number]: { [j: number]: { transcript: string } } } }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start(): void;
+      };
+    };
+    const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+    if (!Ctor) {
+      setErrorMsg("Speech recognition isn't supported in this browser — type your question below.");
+      return;
+    }
+    const rec = new Ctor();
+    rec.lang = "en-US";
+    rec.interimResults = false;
+    setAdvisorListening(true);
+    rec.onresult = (ev) => {
+      const spoken = ev.results?.[0]?.[0]?.transcript ?? "";
+      if (spoken) void askFitnessAdvisor(spoken);
+    };
+    rec.onerror = () => setAdvisorListening(false);
+    rec.onend = () => setAdvisorListening(false);
+    rec.start();
+  };
 
   const [reps, setReps] = useState(0);
   const [holdSec, setHoldSec] = useState(0);
@@ -129,6 +298,9 @@ export function LiveHudStudioPage() {
 
   // Reset metrics on exercise switch
   useEffect(() => {
+    trackerRef.current.setExercise(selectedExercise);
+    smootherRef.current.reset();
+    gestureRef.current.reset();
     setReps(0);
     setHoldSec(0);
     setRejectedReps(0);
@@ -160,7 +332,7 @@ export function LiveHudStudioPage() {
           setReps(0);
           setHoldSec(0);
           setRejectedReps(0);
-          fsmRef.current.reset();
+          trackerRef.current.reset();
         }
       },
       (speaking) => setSpeakingCue(speaking)
@@ -257,55 +429,80 @@ export function LiveHudStudioPage() {
             setViewAngle(framing.viewAngle);
             setFramingToast(framing.toastMessage);
 
-            // Hands-Free Both-Hands-Raised 2.0s Gesture Control
-            const gesture = gestureRef.current.update(lm, nowMs);
-            setHandsHoldPct(Math.round(gesture.progress * 100));
-            if (gesture.fired) {
-              appendLog("Hands-free gesture detected — set completed & saved.", "OPTIMAL");
-              setAriaMessage("Set complete. Starting rest timer.");
+            // Hands-Free Both-Hands-Raised 2.0s Gesture Control (except Pull-ups / Jumping Jacks where hands belong overhead)
+            const activeEx = selectedExerciseRef.current;
+            if (activeEx !== "pullups" && activeEx !== "jumpingJacks") {
+              const gesture = gestureRef.current.update(lm, nowMs);
+              setHandsHoldPct(Math.round(gesture.progress * 100));
+              if (gesture.fired) {
+                appendLog("Hands-free gesture detected — set completed & saved.", "OPTIMAL");
+                setAriaMessage("Set complete. Starting rest timer.");
+                castRef.current.emit({
+                  type: "SET_COMPLETE",
+                  exercise: EXERCISE_SPECS[activeEx].name,
+                  reps,
+                  formScore: Math.round(tel.formScore),
+                  phase: "Complete",
+                  hapticPattern: "REP_SUCCESS",
+                  timestampMs: nowMs,
+                });
+                gestureRef.current.reset();
+              }
+            } else {
+              setHandsHoldPct(0);
+            }
+
+            // Real exercise-specific biomechanical evaluation for ALL 6 exercises
+            const ev = trackerRef.current.process(lm, nowMs);
+            setReps(ev.completedReps);
+            setRejectedReps(ev.rejectedReps);
+            if (activeEx === "planks") setHoldSec(ev.holdSeconds);
+            setTel({
+              primaryLabel: ev.primaryLabel,
+              primaryAngle: ev.primaryAngle,
+              secondaryLabel: ev.secondaryLabel,
+              secondaryAngle: ev.secondaryAngle,
+              metricLabel: ev.metricLabel,
+              metricValue: ev.metricValue,
+              formScore: ev.formScore,
+              phase: ev.phase,
+              status: ev.status,
+              repCount: ev.completedReps,
+              holdSeconds: ev.holdSeconds,
+            });
+
+            if (ev.event?.type === "REP_COMPLETED") {
+              const msg = `${EXERCISE_SPECS[activeEx].name} rep ${ev.event.totalReps} validated.`;
+              appendLog(msg, "OPTIMAL");
+              setAriaMessage(msg);
+              if (!voiceMuted) voiceRef.current?.speakCue(`Rep ${ev.event.totalReps}`, true);
               castRef.current.emit({
-                type: "SET_COMPLETE",
-                exercise: spec.name,
-                reps: fsmRef.current.process(170, nowMs).completedReps,
-                formScore: 95,
-                phase: "Complete",
+                type: "HUD_UPDATE",
+                exercise: EXERCISE_SPECS[activeEx].name,
+                reps: ev.event.totalReps,
+                formScore: Math.round(ev.formScore),
+                phase: ev.phase,
                 hapticPattern: "REP_SUCCESS",
                 timestampMs: nowMs,
               });
-              gestureRef.current.reset();
+            } else if (ev.event?.type === "FORM_ERROR") {
+              appendLog(ev.event.reason, ev.status);
+              setAriaMessage(ev.event.reason);
+              if (!voiceMuted) voiceRef.current?.speakCue(EXERCISE_SPECS[activeEx].shortCue);
+              castRef.current.emit({
+                type: "HAPTIC_PULSE",
+                exercise: EXERCISE_SPECS[activeEx].name,
+                reps: ev.completedReps,
+                formScore: Math.round(ev.formScore),
+                phase: ev.phase,
+                hapticPattern: "FORM_WARNING",
+                timestampMs: nowMs,
+              });
             }
-
-            const lKnee = computeJointAngleDeg(lm[LANDMARK.LEFT_HIP], lm[LANDMARK.LEFT_KNEE], lm[LANDMARK.LEFT_ANKLE]);
-            const rKnee = computeJointAngleDeg(lm[LANDMARK.RIGHT_HIP], lm[LANDMARK.RIGHT_KNEE], lm[LANDMARK.RIGHT_ANKLE]);
-            const lHip = computeJointAngleDeg(lm[LANDMARK.LEFT_SHOULDER], lm[LANDMARK.LEFT_HIP], lm[LANDMARK.LEFT_KNEE]);
-            const avgKnee = (lKnee + rKnee) / 2;
-            const valgus = Math.max(
-              computeKneeValgusIndex(lm[LANDMARK.LEFT_HIP], lm[LANDMARK.LEFT_KNEE], lm[LANDMARK.LEFT_ANKLE]),
-              computeKneeValgusIndex(lm[LANDMARK.RIGHT_HIP], lm[LANDMARK.RIGHT_KNEE], lm[LANDMARK.RIGHT_ANKLE])
-            );
-            const asym = computeBilateralAsymmetryPct(lKnee, rKnee);
-            const st: JointStatus = valgus > 0.18 || asym > 10 ? "MAJOR_ERROR" : valgus > 0.13 ? "MINOR_DEVIATION" : "OPTIMAL";
-
-            const fsmRes = fsmRef.current.process(avgKnee, nowMs);
-            setReps(fsmRes.completedReps);
-            setRejectedReps(fsmRes.rejectedReps);
-            setTel({
-              primaryLabel: "Knee",
-              primaryAngle: avgKnee,
-              secondaryLabel: "Hip",
-              secondaryAngle: lHip,
-              metricLabel: "Valgus",
-              metricValue: valgus.toFixed(2),
-              formScore: st === "OPTIMAL" ? 95 : st === "MINOR_DEVIATION" ? 77 : 58,
-              phase: fsmRes.phase,
-              status: st,
-              repCount: fsmRes.completedReps,
-              holdSeconds: 0,
-            });
 
             ctx.lineCap = "round";
             ctx.lineWidth = highContrastSkeleton ? 4.5 : 2.5;
-            ctx.strokeStyle = highContrastSkeleton ? "#0F172A" : st === "OPTIMAL" ? "#0D9488" : STATUS_HEX[st];
+            ctx.strokeStyle = highContrastSkeleton ? "#0F172A" : ev.status === "OPTIMAL" ? "#0D9488" : STATUS_HEX[ev.status];
             for (const [s, e] of SKELETON_CONNECTIONS) {
               const p1 = lm[s];
               const p2 = lm[e];
@@ -314,6 +511,27 @@ export function LiveHudStudioPage() {
               ctx.moveTo(p1.x * canvas.width, p1.y * canvas.height);
               ctx.lineTo(p2.x * canvas.width, p2.y * canvas.height);
               ctx.stroke();
+            }
+
+            // Draw floating degree pills directly over active joints
+            for (const anchor of ev.pillAnchors) {
+              const px = anchor.pt.x * canvas.width;
+              const py = anchor.pt.y * canvas.height;
+              ctx.save();
+              ctx.font = "600 12px ui-sans-serif, system-ui, sans-serif";
+              const w = ctx.measureText(anchor.label).width + 20;
+              ctx.fillStyle = "rgba(255,255,255,0.92)";
+              ctx.strokeStyle = STATUS_HEX[ev.status];
+              ctx.lineWidth = 1.8;
+              ctx.beginPath();
+              ctx.roundRect(px - w / 2, py - 13, w, 26, 999);
+              ctx.fill();
+              ctx.stroke();
+              ctx.fillStyle = "#0F172A";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(anchor.label, px, py);
+              ctx.restore();
             }
           }
         }
@@ -374,7 +592,7 @@ export function LiveHudStudioPage() {
     setHoldSec(0);
     setRejectedReps(0);
     setElapsedSec(0);
-    fsmRef.current.reset();
+    trackerRef.current.reset();
     setAriaMessage("Session reset.");
   };
 
@@ -468,6 +686,21 @@ export function LiveHudStudioPage() {
 
           <button
             type="button"
+            disabled={savingVideo}
+            onClick={isRecording ? stopRecording : startRecording}
+            className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-full px-4 text-xs font-bold transition ${
+              isRecording
+                ? "bg-formError text-white shadow-md"
+                : "glass-card-strong text-slateNavy hover:border-formError/40"
+            }`}
+            title="Record & save workout video to your Profile history"
+          >
+            {isRecording ? <Square className="h-3.5 w-3.5 fill-current" /> : <Video className="h-4 w-4 text-formError" />}
+            <span>{savingVideo ? "Saving..." : isRecording ? "Stop & Save" : "Record"}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={toggleCasting}
             aria-pressed={castingConnected}
             className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition ${
@@ -535,6 +768,22 @@ export function LiveHudStudioPage() {
         })}
       </div>
 
+      {savedNotice && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-teal-200 bg-teal-50 px-4 py-3 text-xs font-semibold text-vitalityTeal"
+        >
+          <span>{savedNotice}</span>
+          <button
+            type="button"
+            onClick={() => openUserProfile(user.userId)}
+            className="rounded-full bg-white px-3 py-1 text-xs font-bold text-azureDeep shadow-sm hover:bg-azureWash"
+          >
+            View in Profile →
+          </button>
+        </div>
+      )}
+
       {errorMsg && (
         <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-formError">
           {errorMsg}
@@ -583,15 +832,38 @@ export function LiveHudStudioPage() {
                 </>
               ) : (
                 <SkeletonCanvas
+                  key={selectedExercise}
                   exercise={selectedExercise}
                   playing={!isPaused}
                   highContrast={highContrastSkeleton}
                   formScenario={scenario}
                   onTelemetry={handleDemoTelemetry}
                   onRepCompleted={handleDemoRep}
+                  onCanvasReady={handleDemoCanvasReady}
                   label={`Live skeleton coaching for ${spec.name}`}
                 />
               )}
+
+              {/* Active Exercise Unique Indicator + Recording Pill */}
+              <div className="pointer-events-none absolute bottom-16 left-3 flex flex-wrap items-center gap-2">
+                <span
+                  className="rounded-full border border-white/80 px-3 py-1 text-[11px] font-extrabold shadow-sm"
+                  style={{ backgroundColor: spec.pastelHex, color: spec.pastelTextHex }}
+                >
+                  {spec.name} Demo · {spec.pastelGroup}
+                </span>
+                {isRecording && (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-formError px-3 py-1 text-[11px] font-bold text-white shadow-md tabular-nums">
+                    <span className="h-2 w-2 animate-pulse rounded-full bg-white" />
+                    REC {String(Math.floor(recSec / 60)).padStart(2, "0")}:{String(recSec % 60).padStart(2, "0")}
+                  </span>
+                )}
+                {savingVideo && (
+                  <span className="rounded-full bg-white/95 px-3 py-1 text-[11px] font-bold text-vitalityTeal shadow-sm">
+                    Saving video...
+                  </span>
+                )}
+              </div>
 
               {/* Floating Angle Pills + 360° View Badge */}
               <div className="pointer-events-none absolute left-3 top-3 flex flex-wrap gap-2">
@@ -776,6 +1048,94 @@ export function LiveHudStudioPage() {
                 </div>
               ))}
             </div>
+          </GlassCard>
+
+          {/* Interactive AI Voice Fitness Advisor */}
+          <GlassCard strong className="space-y-3 p-5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 text-sm font-bold text-slateNavy">
+                <Sparkles className="h-4 w-4 text-vitalityTeal" />
+                AI Voice Fitness Advisor
+              </h2>
+              <span className="rounded-full bg-teal-50 px-2.5 py-0.5 text-[10px] font-bold text-vitalityTeal">
+                Personalized
+              </span>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                "What should I train today?",
+                "Fix my squat depth",
+                "15-min workout",
+              ].map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => void askFitnessAdvisor(q)}
+                  className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slateGray transition hover:border-vitalityTeal hover:text-vitalityTeal"
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+
+            {advisorReply && (
+              <div className="space-y-2 rounded-2xl border border-teal-100 bg-teal-50/70 p-3 text-xs text-slateNavy">
+                <p className="m-0 leading-relaxed">{advisorReply.reply}</p>
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {advisorReply.recommendations.map((rec) => (
+                    <button
+                      key={`${rec.exercise}-${rec.label}`}
+                      type="button"
+                      onClick={() => {
+                        if (rec.exercise in EXERCISE_SPECS) {
+                          setSelectedExercise(rec.exercise as ExerciseId);
+                        }
+                      }}
+                      className="rounded-lg bg-white px-2.5 py-1 text-[10px] font-bold text-azureDeep shadow-sm hover:bg-azureWash"
+                    >
+                      {rec.label} · {rec.detail}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void askFitnessAdvisor(advisorPrompt);
+              }}
+              className="flex items-center gap-2"
+            >
+              <button
+                type="button"
+                onClick={startAdvisorVoice}
+                aria-label="Ask AI advisor by voice"
+                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full border transition ${
+                  advisorListening
+                    ? "border-formError bg-formError text-white animate-pulse"
+                    : "border-slate-200 bg-white text-vitalityTeal hover:border-vitalityTeal"
+                }`}
+              >
+                <Mic className="h-4 w-4" />
+              </button>
+              <input
+                type="text"
+                value={advisorPrompt}
+                onChange={(e) => setAdvisorPrompt(e.target.value)}
+                placeholder={advisorLoading ? "Thinking..." : "Ask your fitness advisor..."}
+                className="min-h-[44px] flex-1 rounded-full border border-slate-200 bg-white px-3.5 text-xs text-slateNavy placeholder:text-slate-400 focus:border-vitalityTeal focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={advisorLoading || !advisorPrompt.trim()}
+                aria-label="Send advisor prompt"
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-brand-gradient text-white shadow-teal-glow disabled:opacity-45"
+              >
+                <Send className="h-4 w-4" />
+              </button>
+            </form>
           </GlassCard>
 
           {/* Deviation Log Feed */}

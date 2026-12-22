@@ -1,6 +1,7 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { platformApi, type ApiProfile } from "./api";
 
 export type AppPage =
   | "home"
@@ -32,16 +33,23 @@ export interface BipaConsentRecord {
 }
 
 export interface UserProfile {
+  userId: string;
   name: string;
   handle: string;
   email: string;
+  avatarUrl: string | null;
+  bio: string;
+  fitnessInterests: string[];
+  fitnessGoals: string;
   tier: "Pro" | "Trial" | "Starter";
+  guild: string;
   globalRank: number;
   lifetimeReps: number;
   lifetimeTonnageKg: number;
   streakDays: number;
   avgFormScore: number;
   readinessScore: number;
+  dailyPoints: number;
 }
 
 export interface AppStateContextValue {
@@ -49,6 +57,13 @@ export interface AppStateContextValue {
   setPage: (p: AppPage) => void;
   isAuthenticated: boolean;
   user: UserProfile;
+  applyProfileUpdate: (p: ApiProfile) => void;
+  refreshUser: () => Promise<void>;
+  viewingProfileId: string;
+  openUserProfile: (userId: string) => void;
+  pendingMessageRecipientId: string | null;
+  openMessageRequestTo: (userId: string) => void;
+  clearPendingMessageRecipient: () => void;
   signIn: (name?: string, email?: string) => void;
   signOut: () => void;
   selectedExercise: ExerciseId;
@@ -69,16 +84,23 @@ export interface AppStateContextValue {
 }
 
 const DEFAULT_USER: UserProfile = {
+  userId: "u-maya",
   name: "Maya Patel",
   handle: "@mayamoves",
   email: "maya@fitsphere.ai",
+  avatarUrl: null,
+  bio: "Building pain-free squat depth, clean pull-ups, and calm daily consistency.",
+  fitnessInterests: ["Squats & Mobility", "Core Stability", "Calisthenics"],
+  fitnessGoals: "Hit 96% average squat form score and unlock 3-minute plank hold.",
   tier: "Pro",
-  globalRank: 142,
+  guild: "Chicago Loop Guild",
+  globalRank: 4,
   lifetimeReps: 18420,
   lifetimeTonnageKg: 64280,
   streakDays: 19,
   avgFormScore: 93.6,
   readinessScore: 88,
+  dailyPoints: 140,
 };
 
 const DEFAULT_BIPA: BipaConsentRecord = {
@@ -89,12 +111,36 @@ const DEFAULT_BIPA: BipaConsentRecord = {
   version: "BIPA-2026.1",
 };
 
+function apiToUser(p: ApiProfile): UserProfile {
+  return {
+    userId: p.user_id,
+    name: p.name,
+    handle: p.handle,
+    email: p.email,
+    avatarUrl: p.avatar_url,
+    bio: p.bio,
+    fitnessInterests: p.fitness_interests,
+    fitnessGoals: p.fitness_goals,
+    tier: p.tier,
+    guild: p.guild,
+    globalRank: p.global_rank,
+    lifetimeReps: p.lifetime_reps,
+    lifetimeTonnageKg: p.lifetime_tonnage_kg,
+    streakDays: p.streak_days,
+    avgFormScore: p.avg_form_score,
+    readinessScore: p.readiness_score,
+    dailyPoints: p.daily_points,
+  };
+}
+
 const AppStateContext = createContext<AppStateContextValue | null>(null);
 
 export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const [page, setPage] = useState<AppPage>("home");
   const [isAuthenticated, setIsAuthenticated] = useState(true);
   const [user, setUser] = useState<UserProfile>(DEFAULT_USER);
+  const [viewingProfileId, setViewingProfileId] = useState<string>("u-maya");
+  const [pendingMessageRecipientId, setPendingMessageRecipientId] = useState<string | null>(null);
   const [selectedExercise, setSelectedExercise] = useState<ExerciseId>("squats");
   const [studioMode, setStudioMode] = useState<StudioMode>("practice");
   const [highContrastSkeleton, setHighContrastSkeleton] = useState(false);
@@ -105,6 +151,37 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     "[08:12:41] Ephemeral RAM cycle active — 0 raw frames retained (< 33 ms purge).",
     "[Yesterday] Biomechanical JSON report exported locally.",
   ]);
+
+  const applyProfileUpdate = useCallback((p: ApiProfile) => {
+    setUser(apiToUser(p));
+  }, []);
+
+  const refreshUser = useCallback(async () => {
+    try {
+      const profile = await platformApi.getProfile("u-maya");
+      setUser(apiToUser(profile));
+    } catch {
+      // Keep local fallback when backend temporarily unavailable
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshUser();
+  }, [refreshUser]);
+
+  const openUserProfile = useCallback((userId: string) => {
+    setViewingProfileId(userId);
+    setPage("profile");
+  }, []);
+
+  const openMessageRequestTo = useCallback((userId: string) => {
+    setPendingMessageRecipientId(userId);
+    setPage("messages");
+  }, []);
+
+  const clearPendingMessageRecipient = useCallback(() => {
+    setPendingMessageRecipientId(null);
+  }, []);
 
   const signIn = useCallback((name?: string, email?: string) => {
     setIsAuthenticated(true);
@@ -170,6 +247,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         setPage,
         isAuthenticated,
         user,
+        applyProfileUpdate,
+        refreshUser,
+        viewingProfileId,
+        openUserProfile,
+        pendingMessageRecipientId,
+        openMessageRequestTo,
+        clearPendingMessageRecipient,
         signIn,
         signOut,
         selectedExercise,

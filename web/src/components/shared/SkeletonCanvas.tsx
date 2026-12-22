@@ -29,6 +29,7 @@ interface SkeletonCanvasProps {
   compact?: boolean;
   onTelemetry?: (t: SimulatedTelemetry) => void;
   onRepCompleted?: (total: number) => void;
+  onCanvasReady?: (canvas: HTMLCanvasElement | null) => void;
   label?: string;
 }
 
@@ -56,6 +57,7 @@ export function SkeletonCanvas({
   compact = false,
   onTelemetry,
   onRepCompleted,
+  onCanvasReady,
   label = "Anonymized biomechanical skeleton tracking preview",
 }: SkeletonCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -65,6 +67,7 @@ export function SkeletonCanvas({
   const cycleStateRef = useRef<"down" | "up">("down");
   const lastEmitRef = useRef(0);
   const holdAccRef = useRef(0);
+  const timeAccRef = useRef(0);
 
   const exRef = useRef(exercise);
   const playRef = useRef(playing);
@@ -80,6 +83,7 @@ export function SkeletonCanvas({
     smoothedRef.current = null;
     repCountRef.current = 0;
     holdAccRef.current = 0;
+    timeAccRef.current = 0;
     cycleStateRef.current = "down";
   }
 
@@ -92,8 +96,12 @@ export function SkeletonCanvas({
   repCbRef.current = onRepCompleted;
 
   useEffect(() => {
+    onCanvasReady?.(canvasRef.current);
+    return () => onCanvasReady?.(null);
+  }, [onCanvasReady]);
+
+  useEffect(() => {
     let rafId = 0;
-    let timeAcc = 0;
     let lastTs = performance.now();
 
     function frame(now: number) {
@@ -154,13 +162,13 @@ export function SkeletonCanvas({
       const scen = scenRef.current;
       const speed = ex === "jumpingJacks" ? 2.6 : ex === "pullups" ? 1.5 : 1.8;
       if (playRef.current) {
-        timeAcc += dt * speed;
+        timeAccRef.current += dt * speed;
         if (ex === "planks" && scen !== "error") {
           holdAccRef.current += dt;
         }
       }
 
-      const depth = (1 - Math.cos(timeAcc)) * 0.5;
+      const depth = (1 - Math.cos(timeAccRef.current)) * 0.5;
       const prevD = prevDepthRef.current;
       prevDepthRef.current = depth;
 

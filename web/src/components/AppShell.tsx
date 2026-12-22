@@ -49,12 +49,16 @@ const NAV_ITEMS: Array<{
 const MOBILE_PRIMARY_IDS: AppPage[] = ["home", "studio", "posts", "leaderboard"];
 
 export function AppShell() {
-  const { page, setPage, bipa, user } = useAppState();
+  const { page, setPage, openUserProfile, bipa, user } = useAppState();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const navigate = (p: AppPage) => {
-    setPage(p);
+    if (p === "profile") {
+      openUserProfile(user.userId);
+    } else {
+      setPage(p);
+    }
     setMobileMenuOpen(false);
   };
 
